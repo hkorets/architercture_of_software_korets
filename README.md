@@ -1,0 +1,1 @@
+# architercture_of_software_korets
