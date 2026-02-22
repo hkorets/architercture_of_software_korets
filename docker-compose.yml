@@ -1,0 +1,45 @@
+version: '3.8'
+
+services:
+  facade-service:
+    build: ./facade-service
+    container_name: facade-service
+    ports:
+      - "5000:5000"
+    environment:
+      - FLASK_APP=app.py
+      - FLASK_ENV=production
+    depends_on:
+      - logging-service
+      - counter-service
+    networks:
+      - banking-network
+    restart: unless-stopped
+
+  logging-service:
+    build: ./logging-service
+    container_name: logging-service
+    ports:
+      - "5001:5001"
+    environment:
+      - FLASK_APP=app.py
+      - FLASK_ENV=production
+    networks:
+      - banking-network
+    restart: unless-stopped
+
+  counter-service:
+    build: ./counter-service
+    container_name: counter-service
+    ports:
+      - "5002:5002"
+    environment:
+      - FLASK_APP=app.py
+      - FLASK_ENV=production
+    networks:
+      - banking-network
+    restart: unless-stopped
+
+networks:
+  banking-network:
+    driver: bridge
