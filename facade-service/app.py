@@ -1,13 +1,54 @@
 from flask import Flask, request, jsonify
 import requests
 import time
+import os
+import random
 from datetime import datetime
 
 app = Flask(__name__)
 
 # Configuration
-LOGGING_SERVICE_URL = 'http://localhost:5001'
-COUNTER_SERVICE_URL = 'http://localhost:5002'
+# LOGGING_SERVICE_ENDPOINTS is a comma-separated list like
+# logging-service-1:5001,logging-service-2:5001,logging-service-3:5001
+LOGGING_SERVICE_ENDPOINTS = os.getenv('LOGGING_SERVICE_ENDPOINTS', 'logging-service-1:5001')
+COUNTER_SERVICE_URL = os.getenv('COUNTER_SERVICE_URL', 'http://counter-service:5002')
+
+def _parse_logging_endpoints():
+    eps = [e.strip() for e in LOGGING_SERVICE_ENDPOINTS.split(',') if e.strip()]
+    # ensure scheme
+    full = []
+    for e in eps:
+        if e.startswith('http'):
+            full.append(e)
+        else:
+            full.append('http://' + e)
+    return full
+
+def _call_with_failover(path, method='get', json=None, timeout=5):
+    endpoints = _parse_logging_endpoints()
+    random.shuffle(endpoints)
+    last_err = None
+    for ep in endpoints:
+        url = f"{ep}{path}"
+        try:
+            print(f"[FACADE-SERVICE] Trying logging endpoint {ep}")
+            if method.lower() == 'post':
+                r = requests.post(url, json=json, timeout=timeout)
+            else:
+                r = requests.get(url, timeout=timeout)
+            if r.status_code == 200:
+                print(f"[FACADE-SERVICE] Success from {ep}")
+                return r.json()
+            else:
+                last_err = (ep, r.status_code, r.text)
+                print(f"[FACADE-SERVICE] Non-200 from {ep}: {r.status_code}")
+        except Exception as e:
+            last_err = (ep, str(e))
+            print(f"[FACADE-SERVICE] Error contacting {ep}: {e}")
+            continue
+    # all failed
+    print(f"[FACADE-SERVICE] All logging endpoints failed: {last_err}")
+    raise RuntimeError(f"All logging endpoints failed: {last_err}")
 
 # Performance metrics
 logging_service_time = 0.0
@@ -42,14 +83,10 @@ def create_transaction():
         'amount': amount
     }
     
-    # Send to logging service
+    # Send to logging service (with failover)
     logging_start = time.time()
     try:
-        logging_response = requests.post(
-            f'{LOGGING_SERVICE_URL}/log',
-            json=transaction_msg,
-            timeout=5
-        )
+        logging_data = _call_with_failover('/log', method='post', json=transaction_msg, timeout=5)
     except Exception as e:
         return jsonify({'error': f'Logging service error: {str(e)}'}), 500
     finally:
@@ -105,14 +142,10 @@ def get_user_info(user_id):
         global counter_service_time
         counter_service_time += time.time() - counter_start
     
-    # Get transactions from logging service
+    # Get transactions from logging service (with failover)
     logging_start = time.time()
     try:
-        logging_response = requests.get(
-            f'{LOGGING_SERVICE_URL}/transactions/{user_id}',
-            timeout=5
-        )
-        logging_data = logging_response.json()
+        logging_data = _call_with_failover(f'/transactions/{user_id}', method='get', timeout=5)
     except Exception as e:
         return jsonify({'error': f'Logging service error: {str(e)}'}), 500
     finally:
@@ -175,7 +208,13 @@ def reset_metrics():
 def reset_all():
     """Reset all services"""
     try:
-        requests.post(f'{LOGGING_SERVICE_URL}/reset', timeout=5)
+        # reset logging services (try all endpoints but do not fail if one is down)
+        endpoints = _parse_logging_endpoints()
+        for ep in endpoints:
+            try:
+                requests.post(f'{ep}/reset', timeout=3)
+            except:
+                print(f"[FACADE-SERVICE] Warning: reset failed for {ep}")
         requests.post(f'{COUNTER_SERVICE_URL}/reset', timeout=5)
         
         global logging_service_time, counter_service_time
