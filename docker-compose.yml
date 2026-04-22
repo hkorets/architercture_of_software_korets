@@ -1,0 +1,165 @@
+version: '3.8'
+
+services:
+  config-server:
+    build: ./config-server
+    container_name: config-server
+    ports:
+      - "18003:5003"
+    networks:
+      - banking-network
+    restart: unless-stopped
+
+  hazelcast-1:
+    image: hazelcast/hazelcast:5.2.1
+    container_name: hazelcast-1
+    environment:
+      - HZ_CLUSTERNAME=dev
+    networks:
+      - banking-network
+    restart: unless-stopped
+
+  hazelcast-2:
+    image: hazelcast/hazelcast:5.2.1
+    container_name: hazelcast-2
+    environment:
+      - HZ_CLUSTERNAME=dev
+    networks:
+      - banking-network
+    restart: unless-stopped
+
+  hazelcast-3:
+    image: hazelcast/hazelcast:5.2.1
+    container_name: hazelcast-3
+    environment:
+      - HZ_CLUSTERNAME=dev
+    networks:
+      - banking-network
+    restart: unless-stopped
+
+  logging-service-1:
+    build: ./logging-service
+    container_name: logging-service-1
+    environment:
+      - SERVICE_NAME=logging-service
+      - SERVICE_INSTANCE_NAME=logging-service-1
+      - SERVICE_URL=http://logging-service-1:5001
+      - CONFIG_SERVER_URL=http://config-server:5003
+      - HAZELCAST_MEMBERS=hazelcast-1:5701,hazelcast-2:5701,hazelcast-3:5701
+    networks:
+      - banking-network
+    depends_on:
+      - config-server
+      - hazelcast-1
+      - hazelcast-2
+      - hazelcast-3
+    restart: unless-stopped
+
+  logging-service-2:
+    build: ./logging-service
+    container_name: logging-service-2
+    environment:
+      - SERVICE_NAME=logging-service
+      - SERVICE_INSTANCE_NAME=logging-service-2
+      - SERVICE_URL=http://logging-service-2:5001
+      - CONFIG_SERVER_URL=http://config-server:5003
+      - HAZELCAST_MEMBERS=hazelcast-1:5701,hazelcast-2:5701,hazelcast-3:5701
+    networks:
+      - banking-network
+    depends_on:
+      - config-server
+      - hazelcast-1
+      - hazelcast-2
+      - hazelcast-3
+    restart: unless-stopped
+
+  logging-service-3:
+    build: ./logging-service
+    container_name: logging-service-3
+    environment:
+      - SERVICE_NAME=logging-service
+      - SERVICE_INSTANCE_NAME=logging-service-3
+      - SERVICE_URL=http://logging-service-3:5001
+      - CONFIG_SERVER_URL=http://config-server:5003
+      - HAZELCAST_MEMBERS=hazelcast-1:5701,hazelcast-2:5701,hazelcast-3:5701
+    networks:
+      - banking-network
+    depends_on:
+      - config-server
+      - hazelcast-1
+      - hazelcast-2
+      - hazelcast-3
+    restart: unless-stopped
+
+  counter-service:
+    build: ./counter-service
+    container_name: counter-service
+    ports:
+      - "18002:5002"
+    environment:
+      - POSTGRES_HOST=postgres
+      - POSTGRES_PORT=5432
+      - POSTGRES_DB=appdb
+      - POSTGRES_USER=appuser
+      - POSTGRES_PASSWORD=apppassword
+      - SERVICE_NAME=counter-service
+      - SERVICE_INSTANCE_NAME=counter-service
+      - SERVICE_URL=http://counter-service:5002
+      - CONFIG_SERVER_URL=http://config-server:5003
+      - HAZELCAST_MEMBERS=hazelcast-1:5701,hazelcast-2:5701,hazelcast-3:5701
+    networks:
+      - banking-network
+    depends_on:
+      - config-server
+      - postgres
+      - hazelcast-1
+      - hazelcast-2
+      - hazelcast-3
+    restart: unless-stopped
+
+  facade-service:
+    build: ./facade-service
+    container_name: facade-service
+    ports:
+      - "18000:5000"
+    environment:
+      - FLASK_APP=app.py
+      - FLASK_ENV=production
+      - SERVICE_NAME=facade-service
+      - SERVICE_INSTANCE_NAME=facade-service
+      - SERVICE_URL=http://facade-service:5000
+      - CONFIG_SERVER_URL=http://config-server:5003
+      - HAZELCAST_MEMBERS=hazelcast-1:5701,hazelcast-2:5701,hazelcast-3:5701
+    depends_on:
+      - config-server
+      - logging-service-1
+      - logging-service-2
+      - logging-service-3
+      - counter-service
+      - hazelcast-1
+      - hazelcast-2
+      - hazelcast-3
+    networks:
+      - banking-network
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:15
+    container_name: postgres
+    environment:
+      - POSTGRES_DB=appdb
+      - POSTGRES_USER=appuser
+      - POSTGRES_PASSWORD=apppassword
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    networks:
+      - banking-network
+    restart: unless-stopped
+
+networks:
+  banking-network:
+    driver: bridge
+
+volumes:
+  postgres-data:
+    driver: local
