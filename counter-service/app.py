@@ -3,9 +3,8 @@ import os
 import time
 import threading
 
-import requests
+import consul
 import hazelcast
-import psycopg2
 from psycopg2.extras import RealDictCursor
 from psycopg2.pool import ThreadedConnectionPool
 
@@ -17,17 +16,29 @@ PG_DB = os.getenv('POSTGRES_DB', 'appdb')
 PG_USER = os.getenv('POSTGRES_USER', 'appuser')
 PG_PASSWORD = os.getenv('POSTGRES_PASSWORD', 'apppassword')
 
-CONFIG_SERVER_URL = os.getenv('CONFIG_SERVER_URL', 'http://config-server:5003')
 SERVICE_NAME = os.getenv('SERVICE_NAME', 'counter-service')
 SERVICE_INSTANCE_NAME = os.getenv('SERVICE_INSTANCE_NAME', 'counter-service')
-SERVICE_URL = os.getenv('SERVICE_URL', 'http://counter-service:5002')
+SERVICE_HOST = os.getenv('SERVICE_HOST', SERVICE_INSTANCE_NAME)
+PORT = int(os.getenv('PORT', 5002))
 
-HAZELCAST_MEMBERS = os.getenv('HAZELCAST_MEMBERS', 'hazelcast-1:5701,hazelcast-2:5701,hazelcast-3:5701')
-hazelcast_members = [m.strip() for m in HAZELCAST_MEMBERS.split(',') if m.strip()]
+CONSUL_HOST = os.getenv('CONSUL_HOST', 'consul')
+CONSUL_PORT = int(os.getenv('CONSUL_PORT', 8500))
+CONSUL_KV_MQ_MEMBERS = os.getenv('CONSUL_KV_MQ_MEMBERS', 'config/mq/hazelcast_members')
+CONSUL_KV_MQ_CLUSTER = os.getenv('CONSUL_KV_MQ_CLUSTER', 'config/mq/cluster_name')
+CONSUL_KV_MQ_QUEUE = os.getenv('CONSUL_KV_MQ_QUEUE', 'config/mq/queue_name')
+
+consul_client = consul.Consul(host=CONSUL_HOST, port=CONSUL_PORT)
 
 pool = None
 hazelcast_client = None
 transaction_queue = None
+
+
+def get_kv_value(key, default_value):
+    _, data = consul_client.kv.get(key)
+    if not data or data.get('Value') is None:
+        return default_value
+    return data['Value'].decode('utf-8')
 
 
 def init_db_pool():
@@ -65,13 +76,18 @@ def init_db_pool():
 def init_hazelcast():
     global hazelcast_client, transaction_queue
 
+    hazelcast_members_raw = get_kv_value(CONSUL_KV_MQ_MEMBERS, 'hazelcast-1:5701,hazelcast-2:5701,hazelcast-3:5701')
+    hazelcast_members = [m.strip() for m in hazelcast_members_raw.split(',') if m.strip()]
+    cluster_name = get_kv_value(CONSUL_KV_MQ_CLUSTER, 'dev')
+    queue_name = get_kv_value(CONSUL_KV_MQ_QUEUE, 'counter_updates')
+
     max_retries = 12
     for attempt in range(1, max_retries + 1):
         try:
             print(f'[COUNTER-SERVICE] Connecting to Hazelcast, attempt {attempt} -> {hazelcast_members}')
-            hazelcast_client = hazelcast.HazelcastClient(cluster_name='dev', cluster_members=hazelcast_members)
-            transaction_queue = hazelcast_client.get_queue('counter_updates').blocking()
-            print('[COUNTER-SERVICE] Connected to Hazelcast queue counter_updates')
+            hazelcast_client = hazelcast.HazelcastClient(cluster_name=cluster_name, cluster_members=hazelcast_members)
+            transaction_queue = hazelcast_client.get_queue(queue_name).blocking()
+            print(f'[COUNTER-SERVICE] Connected to Hazelcast queue {queue_name}')
             return
         except Exception as e:
             print(f'[COUNTER-SERVICE] Hazelcast connection failed (attempt {attempt}): {e}')
@@ -80,27 +96,26 @@ def init_hazelcast():
             time.sleep(2)
 
 
-def register_on_config_server():
-    payload = {
-        'service_name': SERVICE_NAME,
-        'instance_id': SERVICE_INSTANCE_NAME,
-        'service_url': SERVICE_URL
-    }
-
+def register_on_consul():
+    check_url = f'http://{SERVICE_HOST}:{PORT}/health'
     max_retries = 12
+
     for attempt in range(1, max_retries + 1):
         try:
-            response = requests.post(f'{CONFIG_SERVER_URL}/register', json=payload, timeout=5)
-            if response.status_code == 200:
-                print(f'[COUNTER-SERVICE] Registered on config-server as {SERVICE_INSTANCE_NAME}')
-                return
-            print(f'[COUNTER-SERVICE] Config registration failed: HTTP {response.status_code}')
+            consul_client.agent.service.register(
+                name=SERVICE_NAME,
+                service_id=SERVICE_INSTANCE_NAME,
+                address=SERVICE_HOST,
+                port=PORT,
+                check=consul.Check.http(check_url, interval='10s', timeout='3s', deregister='1m')
+            )
+            print(f'[COUNTER-SERVICE] Registered in Consul as {SERVICE_INSTANCE_NAME}')
+            return
         except Exception as e:
-            print(f'[COUNTER-SERVICE] Config registration error (attempt {attempt}): {e}')
+            print(f'[COUNTER-SERVICE] Consul registration error (attempt {attempt}): {e}')
+            time.sleep(2)
 
-        time.sleep(2)
-
-    raise RuntimeError('Unable to register on config-server')
+    raise RuntimeError('Unable to register in Consul')
 
 
 def execute_db(query, params=None, fetchone=False, fetchall=False):
@@ -217,13 +232,12 @@ def reset():
 
 
 if __name__ == '__main__':
+    register_on_consul()
     init_db_pool()
     init_hazelcast()
-    register_on_config_server()
 
     consumer_thread = threading.Thread(target=consume_transactions, daemon=True)
     consumer_thread.start()
 
-    port = int(os.getenv('PORT', 5002))
-    print(f'[COUNTER-SERVICE] Starting on port {port}...')
-    app.run(host='0.0.0.0', port=port, debug=False)
+    print(f'[COUNTER-SERVICE] Starting on port {PORT}...')
+    app.run(host='0.0.0.0', port=PORT, debug=False)

@@ -1,9 +1,11 @@
 # Current Report
 
-Для Lab 4 використовуйте файл [LAB4_REPORT.md](./LAB4_REPORT.md).
+Для Lab 5 використовуйте файл [LAB5_REPORT.md](./LAB5_REPORT.md).
 
 Він містить:
-- посилання на GitHub
-- інструкції для POST/GET перевірок
-- сценарій перевірки відмовостійкості (`docker pause/unpause counter-service`)
-- перелік скріншотів, які треба додати до протоколу
+- посилання на GitHub та гілку `micro_consul`
+- термінальні виводи замість скріншотів
+- перевірку Service Discovery та Consul KV
+- POST/GET експерименти
+- сценарій відмовостійкості (зупинка інстансу + зміна статусу в Consul)
+- результати performance-тестів для двох сценаріїв

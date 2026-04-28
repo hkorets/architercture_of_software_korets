@@ -12,7 +12,7 @@ wait_for() {
   echo " OK"
 }
 
-wait_for http://localhost:18003/health config-server
+wait_for http://localhost:18500/v1/status/leader consul
 wait_for http://localhost:18002/health counter
 wait_for http://localhost:18000/health facade
 

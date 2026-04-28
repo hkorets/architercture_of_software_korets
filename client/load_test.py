@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from threading import Lock
 
 class SimpleBankingTester:
-    def __init__(self, facade_url='http://localhost:5000'):
+    def __init__(self, facade_url='http://localhost:18000'):
         self.facade_url = facade_url
         self.results_lock = Lock()
         self.successful_requests = 0
@@ -30,7 +30,7 @@ class SimpleBankingTester:
                 json={'user_id': user_id, 'amount': amount},
                 timeout=30
             )
-            if response.status_code == 200:
+            if response.status_code in (200, 202):
                 with self.results_lock:
                     self.successful_requests += 1
                 return response.json()
@@ -231,7 +231,10 @@ class SimpleBankingTester:
         for tx in transactions:
             result = self.create_transaction(tx['user'], tx['amount'])
             if result:
-                print(f"  ✓ {tx['user']:10} {tx['amount']:+6} → Balance: {result.get('balance'):6}")
+                print(
+                    f"  ✓ {tx['user']:10} {tx['amount']:+6} "
+                    f"→ status={result.get('status')} delivery={result.get('delivery')}"
+                )
         
         print("\n[TEST] Retrieving all accounts...")
         try:
@@ -249,7 +252,7 @@ class SimpleBankingTester:
 def main():
     import sys
     
-    facade_url = sys.argv[1] if len(sys.argv) > 1 else 'http://localhost:5000'
+    facade_url = sys.argv[1] if len(sys.argv) > 1 else 'http://localhost:18000'
     print(f"[TESTER] Using facade URL: {facade_url}")
     
     tester = SimpleBankingTester(facade_url)

@@ -1,14 +1,33 @@
 version: '3.8'
 
 services:
-  config-server:
-    build: ./config-server
-    container_name: config-server
+  consul:
+    image: hashicorp/consul:1.21
+    container_name: consul
+    command: agent -dev -client=0.0.0.0 -ui
     ports:
-      - "18003:5003"
+      - "18500:8500"
     networks:
       - banking-network
     restart: unless-stopped
+
+  consul-kv-init:
+    image: curlimages/curl:8.8.0
+    container_name: consul-kv-init
+    depends_on:
+      - consul
+    command: >
+      sh -c "
+      until curl -sf http://consul:8500/v1/status/leader; do sleep 2; done &&
+      curl -sf -X PUT --data 'hazelcast-1:5701,hazelcast-2:5701,hazelcast-3:5701' http://consul:8500/v1/kv/config/hazelcast/members &&
+      curl -sf -X PUT --data 'dev' http://consul:8500/v1/kv/config/hazelcast/cluster_name &&
+      curl -sf -X PUT --data 'hazelcast-1:5701,hazelcast-2:5701,hazelcast-3:5701' http://consul:8500/v1/kv/config/mq/hazelcast_members &&
+      curl -sf -X PUT --data 'dev' http://consul:8500/v1/kv/config/mq/cluster_name &&
+      curl -sf -X PUT --data 'counter_updates' http://consul:8500/v1/kv/config/mq/queue_name
+      "
+    networks:
+      - banking-network
+    restart: "no"
 
   hazelcast-1:
     image: hazelcast/hazelcast:5.2.1
@@ -43,13 +62,15 @@ services:
     environment:
       - SERVICE_NAME=logging-service
       - SERVICE_INSTANCE_NAME=logging-service-1
-      - SERVICE_URL=http://logging-service-1:5001
-      - CONFIG_SERVER_URL=http://config-server:5003
-      - HAZELCAST_MEMBERS=hazelcast-1:5701,hazelcast-2:5701,hazelcast-3:5701
+      - SERVICE_HOST=logging-service-1
+      - PORT=5001
+      - CONSUL_HOST=consul
+      - CONSUL_PORT=8500
     networks:
       - banking-network
     depends_on:
-      - config-server
+      - consul
+      - consul-kv-init
       - hazelcast-1
       - hazelcast-2
       - hazelcast-3
@@ -61,13 +82,15 @@ services:
     environment:
       - SERVICE_NAME=logging-service
       - SERVICE_INSTANCE_NAME=logging-service-2
-      - SERVICE_URL=http://logging-service-2:5001
-      - CONFIG_SERVER_URL=http://config-server:5003
-      - HAZELCAST_MEMBERS=hazelcast-1:5701,hazelcast-2:5701,hazelcast-3:5701
+      - SERVICE_HOST=logging-service-2
+      - PORT=5001
+      - CONSUL_HOST=consul
+      - CONSUL_PORT=8500
     networks:
       - banking-network
     depends_on:
-      - config-server
+      - consul
+      - consul-kv-init
       - hazelcast-1
       - hazelcast-2
       - hazelcast-3
@@ -79,13 +102,15 @@ services:
     environment:
       - SERVICE_NAME=logging-service
       - SERVICE_INSTANCE_NAME=logging-service-3
-      - SERVICE_URL=http://logging-service-3:5001
-      - CONFIG_SERVER_URL=http://config-server:5003
-      - HAZELCAST_MEMBERS=hazelcast-1:5701,hazelcast-2:5701,hazelcast-3:5701
+      - SERVICE_HOST=logging-service-3
+      - PORT=5001
+      - CONSUL_HOST=consul
+      - CONSUL_PORT=8500
     networks:
       - banking-network
     depends_on:
-      - config-server
+      - consul
+      - consul-kv-init
       - hazelcast-1
       - hazelcast-2
       - hazelcast-3
@@ -104,13 +129,15 @@ services:
       - POSTGRES_PASSWORD=apppassword
       - SERVICE_NAME=counter-service
       - SERVICE_INSTANCE_NAME=counter-service
-      - SERVICE_URL=http://counter-service:5002
-      - CONFIG_SERVER_URL=http://config-server:5003
-      - HAZELCAST_MEMBERS=hazelcast-1:5701,hazelcast-2:5701,hazelcast-3:5701
+      - SERVICE_HOST=counter-service
+      - PORT=5002
+      - CONSUL_HOST=consul
+      - CONSUL_PORT=8500
     networks:
       - banking-network
     depends_on:
-      - config-server
+      - consul
+      - consul-kv-init
       - postgres
       - hazelcast-1
       - hazelcast-2
@@ -127,11 +154,13 @@ services:
       - FLASK_ENV=production
       - SERVICE_NAME=facade-service
       - SERVICE_INSTANCE_NAME=facade-service
-      - SERVICE_URL=http://facade-service:5000
-      - CONFIG_SERVER_URL=http://config-server:5003
-      - HAZELCAST_MEMBERS=hazelcast-1:5701,hazelcast-2:5701,hazelcast-3:5701
+      - SERVICE_HOST=facade-service
+      - PORT=5000
+      - CONSUL_HOST=consul
+      - CONSUL_PORT=8500
     depends_on:
-      - config-server
+      - consul
+      - consul-kv-init
       - logging-service-1
       - logging-service-2
       - logging-service-3

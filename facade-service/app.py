@@ -5,17 +5,25 @@ import os
 import random
 from datetime import datetime
 
+import consul
 import hazelcast
 
 app = Flask(__name__)
 
-CONFIG_SERVER_URL = os.getenv('CONFIG_SERVER_URL', 'http://config-server:5003')
 SERVICE_NAME = os.getenv('SERVICE_NAME', 'facade-service')
 SERVICE_INSTANCE_NAME = os.getenv('SERVICE_INSTANCE_NAME', 'facade-service')
-SERVICE_URL = os.getenv('SERVICE_URL', 'http://facade-service:5000')
+SERVICE_HOST = os.getenv('SERVICE_HOST', SERVICE_INSTANCE_NAME)
+PORT = int(os.getenv('PORT', 5000))
+SERVICE_URL = os.getenv('SERVICE_URL', f'http://{SERVICE_HOST}:{PORT}')
 
-HAZELCAST_MEMBERS = os.getenv('HAZELCAST_MEMBERS', 'hazelcast-1:5701,hazelcast-2:5701,hazelcast-3:5701')
-hazelcast_members = [m.strip() for m in HAZELCAST_MEMBERS.split(',') if m.strip()]
+CONSUL_HOST = os.getenv('CONSUL_HOST', 'consul')
+CONSUL_PORT = int(os.getenv('CONSUL_PORT', 8500))
+
+CONSUL_KV_MQ_MEMBERS = os.getenv('CONSUL_KV_MQ_MEMBERS', 'config/mq/hazelcast_members')
+CONSUL_KV_MQ_CLUSTER = os.getenv('CONSUL_KV_MQ_CLUSTER', 'config/mq/cluster_name')
+CONSUL_KV_MQ_QUEUE = os.getenv('CONSUL_KV_MQ_QUEUE', 'config/mq/queue_name')
+
+consul_client = consul.Consul(host=CONSUL_HOST, port=CONSUL_PORT)
 
 client = None
 transaction_queue = None
@@ -24,16 +32,31 @@ logging_service_time = 0.0
 counter_service_time = 0.0
 
 
+def get_kv_value(key, default_value):
+    _, data = consul_client.kv.get(key)
+    if not data or data.get('Value') is None:
+        return default_value
+    return data['Value'].decode('utf-8')
+
+
 def init_hazelcast():
     global client, transaction_queue
+
+    hazelcast_members_raw = get_kv_value(CONSUL_KV_MQ_MEMBERS, 'hazelcast-1:5701,hazelcast-2:5701,hazelcast-3:5701')
+    hazelcast_members = [m.strip() for m in hazelcast_members_raw.split(',') if m.strip()]
+    cluster_name = get_kv_value(CONSUL_KV_MQ_CLUSTER, 'dev')
+    queue_name = get_kv_value(CONSUL_KV_MQ_QUEUE, 'counter_updates')
 
     max_retries = 10
     for attempt in range(1, max_retries + 1):
         try:
-            print(f"[FACADE-SERVICE] Connecting to Hazelcast, attempt {attempt} -> {hazelcast_members}")
-            client = hazelcast.HazelcastClient(cluster_name='dev', cluster_members=hazelcast_members)
-            transaction_queue = client.get_queue('counter_updates').blocking()
-            print('[FACADE-SERVICE] Connected to Hazelcast queue counter_updates')
+            print(
+                f"[FACADE-SERVICE] Connecting to Hazelcast, attempt {attempt} "
+                f"-> members={hazelcast_members}, cluster={cluster_name}, queue={queue_name}"
+            )
+            client = hazelcast.HazelcastClient(cluster_name=cluster_name, cluster_members=hazelcast_members)
+            transaction_queue = client.get_queue(queue_name).blocking()
+            print(f'[FACADE-SERVICE] Connected to Hazelcast queue {queue_name}')
             return
         except Exception as e:
             print(f"[FACADE-SERVICE] Hazelcast connection failed (attempt {attempt}): {e}")
@@ -42,36 +65,41 @@ def init_hazelcast():
             time.sleep(2)
 
 
-def register_on_config_server():
-    payload = {
-        'service_name': SERVICE_NAME,
-        'instance_id': SERVICE_INSTANCE_NAME,
-        'service_url': SERVICE_URL
-    }
-
+def register_on_consul():
+    check_url = f'http://{SERVICE_HOST}:{PORT}/health'
     max_retries = 12
+
     for attempt in range(1, max_retries + 1):
         try:
-            response = requests.post(f'{CONFIG_SERVER_URL}/register', json=payload, timeout=5)
-            if response.status_code == 200:
-                print(f"[FACADE-SERVICE] Registered on config-server as {SERVICE_INSTANCE_NAME}")
-                return
-            print(f"[FACADE-SERVICE] Config registration failed: HTTP {response.status_code}")
+            consul_client.agent.service.register(
+                name=SERVICE_NAME,
+                service_id=SERVICE_INSTANCE_NAME,
+                address=SERVICE_HOST,
+                port=PORT,
+                check=consul.Check.http(check_url, interval='10s', timeout='3s', deregister='1m')
+            )
+            print(f"[FACADE-SERVICE] Registered in Consul as {SERVICE_INSTANCE_NAME}")
+            return
         except Exception as e:
-            print(f"[FACADE-SERVICE] Config registration error (attempt {attempt}): {e}")
+            print(f"[FACADE-SERVICE] Consul registration error (attempt {attempt}): {e}")
+            time.sleep(2)
 
-        time.sleep(2)
-
-    raise RuntimeError('Unable to register on config-server')
+    raise RuntimeError('Unable to register in Consul')
 
 
 def get_service_endpoints(service_name):
-    response = requests.get(f'{CONFIG_SERVER_URL}/services/{service_name}', timeout=5)
-    response.raise_for_status()
-    data = response.json()
-    endpoints = data.get('instances', [])
+    _, services = consul_client.health.service(service_name, passing=True)
+    endpoints = []
+    for item in services:
+        svc = item.get('Service', {})
+        address = svc.get('Address') or item.get('Node', {}).get('Address')
+        port = svc.get('Port')
+        if address and port:
+            endpoints.append(f'http://{address}:{port}')
+
     if not endpoints:
-        raise RuntimeError(f'No registered instances for {service_name}')
+        raise RuntimeError(f'No healthy instances for {service_name} in Consul')
+
     return endpoints
 
 
@@ -151,11 +179,6 @@ def create_transaction():
         global counter_service_time
         counter_service_time += time.time() - counter_start
 
-    print(
-        '[FACADE-SERVICE] Transaction accepted and queued: '
-        f'ID={transaction_id}, User={user_id}, Amount={amount}'
-    )
-
     return jsonify({
         'status': 'accepted',
         'transaction_id': transaction_id,
@@ -232,7 +255,6 @@ def reset_metrics():
     global logging_service_time, counter_service_time
     logging_service_time = 0.0
     counter_service_time = 0.0
-    print('[FACADE-SERVICE] Metrics reset')
     return jsonify({'status': 'metrics reset'}), 200
 
 
@@ -263,8 +285,8 @@ def reset_all():
 
 
 if __name__ == '__main__':
+    register_on_consul()
     init_hazelcast()
-    register_on_config_server()
-    port = int(os.getenv('PORT', 5000))
-    print(f'[FACADE-SERVICE] Starting on port {port}...')
-    app.run(host='0.0.0.0', port=port, debug=False)
+
+    print(f"[FACADE-SERVICE] Starting on port {PORT}...")
+    app.run(host='0.0.0.0', port=PORT, debug=False)

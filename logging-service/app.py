@@ -3,31 +3,47 @@ import os
 import time
 from datetime import datetime
 
-import requests
+import consul
 import hazelcast
 
 app = Flask(__name__)
 
 SERVICE_INSTANCE_NAME = os.getenv('SERVICE_INSTANCE_NAME', 'logging-service-1')
 SERVICE_NAME = os.getenv('SERVICE_NAME', 'logging-service')
-SERVICE_URL = os.getenv('SERVICE_URL', f'http://{SERVICE_INSTANCE_NAME}:5001')
-CONFIG_SERVER_URL = os.getenv('CONFIG_SERVER_URL', 'http://config-server:5003')
+SERVICE_HOST = os.getenv('SERVICE_HOST', SERVICE_INSTANCE_NAME)
+PORT = int(os.getenv('PORT', 5001))
+SERVICE_URL = os.getenv('SERVICE_URL', f'http://{SERVICE_HOST}:{PORT}')
 
-HAZELCAST_MEMBERS = os.getenv('HAZELCAST_MEMBERS', 'hazelcast-1:5701,hazelcast-2:5701,hazelcast-3:5701')
-members = [m.strip() for m in HAZELCAST_MEMBERS.split(',') if m.strip()]
+CONSUL_HOST = os.getenv('CONSUL_HOST', 'consul')
+CONSUL_PORT = int(os.getenv('CONSUL_PORT', 8500))
+CONSUL_KV_HZ_MEMBERS = os.getenv('CONSUL_KV_HZ_MEMBERS', 'config/hazelcast/members')
+CONSUL_KV_HZ_CLUSTER = os.getenv('CONSUL_KV_HZ_CLUSTER', 'config/hazelcast/cluster_name')
+
+consul_client = consul.Consul(host=CONSUL_HOST, port=CONSUL_PORT)
 
 client = None
 transactions_map = None
 
 
+def get_kv_value(key, default_value):
+    _, data = consul_client.kv.get(key)
+    if not data or data.get('Value') is None:
+        return default_value
+    return data['Value'].decode('utf-8')
+
+
 def init_hazelcast():
     global client, transactions_map
+
+    members_raw = get_kv_value(CONSUL_KV_HZ_MEMBERS, 'hazelcast-1:5701,hazelcast-2:5701,hazelcast-3:5701')
+    members = [m.strip() for m in members_raw.split(',') if m.strip()]
+    cluster_name = get_kv_value(CONSUL_KV_HZ_CLUSTER, 'dev')
 
     max_retries = 12
     for attempt in range(1, max_retries + 1):
         try:
             print(f'[{SERVICE_INSTANCE_NAME}] Connecting to Hazelcast cluster, attempt {attempt} -> {members}')
-            client = hazelcast.HazelcastClient(cluster_name='dev', cluster_members=members)
+            client = hazelcast.HazelcastClient(cluster_name=cluster_name, cluster_members=members)
             transactions_map = client.get_map('transactions_map').blocking()
             _ = transactions_map.size()
             print(f'[{SERVICE_INSTANCE_NAME}] Connected to Hazelcast and obtained transactions_map')
@@ -39,27 +55,26 @@ def init_hazelcast():
             time.sleep(2)
 
 
-def register_on_config_server():
-    payload = {
-        'service_name': SERVICE_NAME,
-        'instance_id': SERVICE_INSTANCE_NAME,
-        'service_url': SERVICE_URL
-    }
-
+def register_on_consul():
+    check_url = f'http://{SERVICE_HOST}:{PORT}/health'
     max_retries = 12
+
     for attempt in range(1, max_retries + 1):
         try:
-            response = requests.post(f'{CONFIG_SERVER_URL}/register', json=payload, timeout=5)
-            if response.status_code == 200:
-                print(f'[{SERVICE_INSTANCE_NAME}] Registered on config-server')
-                return
-            print(f'[{SERVICE_INSTANCE_NAME}] Config registration failed: HTTP {response.status_code}')
+            consul_client.agent.service.register(
+                name=SERVICE_NAME,
+                service_id=SERVICE_INSTANCE_NAME,
+                address=SERVICE_HOST,
+                port=PORT,
+                check=consul.Check.http(check_url, interval='10s', timeout='3s', deregister='1m')
+            )
+            print(f'[{SERVICE_INSTANCE_NAME}] Registered in Consul')
+            return
         except Exception as e:
-            print(f'[{SERVICE_INSTANCE_NAME}] Config registration error (attempt {attempt}): {e}')
+            print(f'[{SERVICE_INSTANCE_NAME}] Consul registration error (attempt {attempt}): {e}')
+            time.sleep(2)
 
-        time.sleep(2)
-
-    raise RuntimeError('Unable to register on config-server')
+    raise RuntimeError('Unable to register in Consul')
 
 
 @app.route('/health', methods=['GET'])
@@ -99,7 +114,6 @@ def get_user_transactions(user_id):
     try:
         all_values = transactions_map.values()
         user_transactions = [tx for tx in all_values if tx.get('user_id') == user_id]
-        print(f'[{SERVICE_INSTANCE_NAME}] Retrieved {len(user_transactions)} transactions for user {user_id}')
         return jsonify({
             'user_id': user_id,
             'transactions': user_transactions,
@@ -107,7 +121,6 @@ def get_user_transactions(user_id):
             'instance': SERVICE_INSTANCE_NAME
         }), 200
     except Exception as e:
-        print(f'[{SERVICE_INSTANCE_NAME}] Hazelcast read failed: {e}')
         return jsonify({'error': 'Hazelcast read failed', 'detail': str(e)}), 500
 
 
@@ -115,14 +128,12 @@ def get_user_transactions(user_id):
 def get_all_transactions():
     try:
         all_values = transactions_map.values()
-        print(f'[{SERVICE_INSTANCE_NAME}] Retrieved all {len(all_values)} transactions')
         return jsonify({
             'total': len(all_values),
             'transactions': list(all_values),
             'instance': SERVICE_INSTANCE_NAME
         }), 200
     except Exception as e:
-        print(f'[{SERVICE_INSTANCE_NAME}] Hazelcast read failed: {e}')
         return jsonify({'error': 'Hazelcast read failed', 'detail': str(e)}), 500
 
 
@@ -130,17 +141,14 @@ def get_all_transactions():
 def reset():
     try:
         transactions_map.clear()
-        print(f'[{SERVICE_INSTANCE_NAME}] Transactions reset')
         return jsonify({'status': 'reset', 'instance': SERVICE_INSTANCE_NAME}), 200
     except Exception as e:
-        print(f'[{SERVICE_INSTANCE_NAME}] Hazelcast clear failed: {e}')
         return jsonify({'error': 'Hazelcast clear failed', 'detail': str(e)}), 500
 
 
 if __name__ == '__main__':
+    register_on_consul()
     init_hazelcast()
-    register_on_config_server()
 
-    port = int(os.getenv('PORT', 5001))
-    print(f'[{SERVICE_INSTANCE_NAME}] Starting on port {port}...')
-    app.run(host='0.0.0.0', port=port, debug=False)
+    print(f'[{SERVICE_INSTANCE_NAME}] Starting on port {PORT}...')
+    app.run(host='0.0.0.0', port=PORT, debug=False)
